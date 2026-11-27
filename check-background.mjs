@@ -1,0 +1,146 @@
+// Reads the screenshot reproduce.sh takes of two 200x100 dp Views with a red-to-blue gradient that does not repeat, the
+// first sized `20px auto` and the second `20px 100%`, and samples each at 10 dp and at 100 dp from its left edge, half
+// way down. Exits 1 while the `20px 100%` View shows the 20 dp tile and the `20px auto` one shows the gradient across
+// its middle too, 0 once both show the tile alone, 2 when the run cannot tell.
+// Usage: node check-background.mjs <screenshot.png> <20px auto l,t,r,b> <20px 100% l,t,r,b>
+import { readFileSync } from 'node:fs';
+import { inflateSync } from 'node:zlib';
+
+function fail(message) {
+  console.log(`step failed: ${message}`);
+  process.exit(2);
+}
+
+function paeth(left, up, upLeft) {
+  const estimate = left + up - upLeft;
+  const toLeft = Math.abs(estimate - left);
+  const toUp = Math.abs(estimate - up);
+  const toUpLeft = Math.abs(estimate - upLeft);
+  if (toLeft <= toUp && toLeft <= toUpLeft) {
+    return left;
+  }
+  return toUp <= toUpLeft ? up : upLeft;
+}
+
+function predictor(filter, left, up, upLeft) {
+  switch (filter) {
+    case 0:
+      return 0;
+    case 1:
+      return left;
+    case 2:
+      return up;
+    case 3:
+      return (left + up) >> 1;
+    case 4:
+      return paeth(left, up, upLeft);
+    default:
+      throw new Error(`unknown PNG row filter ${filter}`);
+  }
+}
+
+function decodePng(path) {
+  const file = readFileSync(path);
+  if (file.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') {
+    throw new Error(`${path} is not a PNG`);
+  }
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let channels = 0;
+  const compressed = [];
+  while (offset < file.length) {
+    const length = file.readUInt32BE(offset);
+    const type = file.toString('latin1', offset + 4, offset + 8);
+    const body = file.subarray(offset + 8, offset + 8 + length);
+    if (type === 'IHDR') {
+      width = body.readUInt32BE(0);
+      height = body.readUInt32BE(4);
+      const [bitDepth, colorType] = [body[8], body[9]];
+      const interlaced = body[12] !== 0;
+      if (bitDepth !== 8 || interlaced || (colorType !== 2 && colorType !== 6)) {
+        throw new Error(`${path} is not an 8-bit, non-interlaced RGB or RGBA PNG`);
+      }
+      channels = colorType === 6 ? 4 : 3;
+    } else if (type === 'IDAT') {
+      compressed.push(body);
+    } else if (type === 'IEND') {
+      break;
+    }
+    offset += 12 + length;
+  }
+  const filtered = inflateSync(Buffer.concat(compressed));
+  const stride = width * channels;
+  const pixels = Buffer.alloc(height * stride);
+  const emptyRow = Buffer.alloc(stride);
+  for (let row = 0; row < height; row += 1) {
+    const filter = filtered[row * (stride + 1)];
+    const line = filtered.subarray(row * (stride + 1) + 1, (row + 1) * (stride + 1));
+    const current = pixels.subarray(row * stride, (row + 1) * stride);
+    const previous = row > 0 ? pixels.subarray((row - 1) * stride, row * stride) : emptyRow;
+    for (let index = 0; index < stride; index += 1) {
+      const left = index >= channels ? current[index - channels] : 0;
+      const upLeft = index >= channels ? previous[index - channels] : 0;
+      current[index] = (line[index] + predictor(filter, left, previous[index], upLeft)) & 0xff;
+    }
+  }
+  return { width, height, channels, pixels };
+}
+
+function parseBounds(argument, what, image) {
+  const match = /^(\d+),(\d+),(\d+),(\d+)$/.exec(argument ?? '');
+  if (!match) {
+    fail(`the bounds of the ${what} are "${argument}", not "<left>,<top>,<right>,<bottom>"`);
+  }
+  const [left, top, right, bottom] = match.slice(1).map(Number);
+  if (left >= right || top >= bottom || right > image.width || bottom > image.height) {
+    fail(`the bounds of the ${what}, ${argument}, are not inside the ${image.width}x${image.height} screenshot`);
+  }
+  return { left, top, right, bottom };
+}
+
+function colourAt(image, x, y) {
+  const at = (Math.round(y) * image.width + Math.round(x)) * image.channels;
+  return [image.pixels[at], image.pixels[at + 1], image.pixels[at + 2]];
+}
+
+// White is the View's own background; the gradient half way down mixes red and blue with no green.
+function nameOf([r, g, b]) {
+  if (r > 235 && g > 235 && b > 235) return 'white (no tile)';
+  if (g < 70 && r + b > 180) return 'the gradient';
+  return `rgb(${r}, ${g}, ${b})`;
+}
+
+function sample(image, box, what) {
+  const dp = (box.right - box.left) / 200;
+  const middle = (box.top + box.bottom) / 2;
+  const inside = nameOf(colourAt(image, box.left + 10 * dp, middle));
+  const across = nameOf(colourAt(image, box.left + 100 * dp, middle));
+  console.log(`${what}: ${box.right - box.left}x${box.bottom - box.top} px; at 10 dp: ${inside}; at 100 dp: ${across}`);
+  return { inside, across };
+}
+
+const [screenshot, autoArgument, bothArgument] = process.argv.slice(2);
+let image;
+try {
+  image = decodePng(screenshot);
+} catch (error) {
+  fail(error.message);
+}
+const auto = sample(image, parseBounds(autoArgument, "'20px auto' view", image), "backgroundSize: '20px auto'");
+const both = sample(image, parseBounds(bothArgument, "'20px 100%' view", image), "backgroundSize: '20px 100%'");
+
+if (both.inside !== 'the gradient' || both.across !== 'white (no tile)') {
+  console.log("SUMMARY: the '20px 100%' view does not show a 20 dp tile where the run looks for it, so the run cannot tell");
+  process.exit(2);
+}
+if (auto.inside === 'the gradient' && auto.across === 'white (no tile)') {
+  console.log("SUMMARY: '20px auto' draws the same 20 dp tile as '20px 100%'; exit 0");
+  process.exit(0);
+}
+if (auto.inside === 'the gradient' && auto.across === 'the gradient') {
+  console.log("SUMMARY: '20px auto' fills the whole view with the gradient, where '20px 100%' draws a 20 dp tile; exit 1");
+  process.exit(1);
+}
+console.log(`SUMMARY: the '20px auto' view shows ${auto.inside} at 10 dp and ${auto.across} at 100 dp, neither the tile nor the whole view`);
+process.exit(2);
